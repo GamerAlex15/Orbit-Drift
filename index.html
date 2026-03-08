@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0a0a12">
+    <title>Orbit Drift</title>
+    <style>
+        :root {
+            --bg: #0a0a12;
+            --primary: #4f46e5;
+            --accent: #f43f5e;
+            --text: #ffffff;
+        }
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background: var(--bg);
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            touch-action: none;
+            user-select: none;
+            overscroll-behavior: none;
+        }
+        canvas {
+            display: block;
+        }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 0;
+            width: 100%;
+            text-align: center;
+            color: var(--text);
+            pointer-events: none;
+        }
+        #score { font-size: 2.5rem; font-weight: 800; text-shadow: 0 4px 10px rgba(0,0,0,0.5); }
+        #overlay {
+            position: fixed;
+            inset: 0;
+            background: rgba(10, 10, 18, 0.85);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            z-index: 10;
+        }
+        .btn {
+            background: var(--primary);
+            color: white;
+            padding: 15px 40px;
+            border-radius: 50px;
+            font-size: 1.2rem;
+            font-weight: bold;
+            border: none;
+            cursor: pointer;
+            pointer-events: auto;
+            margin-top: 20px;
+            box-shadow: 0 10px 20px rgba(79, 70, 229, 0.3);
+        }
+        h1 { margin-bottom: 0.5rem; font-size: 3rem; letter-spacing: -1px; }
+        p { opacity: 0.8; margin-bottom: 2rem; max-width: 250px; line-height: 1.5; text-align: center; }
+    </style>
+</head>
+<body>
+
+    <div id="ui">
+        <div id="score">0</div>
+    </div>
+
+    <div id="overlay">
+        <h1 id="overlay-title">ORBIT DRIFT</h1>
+        <p id="overlay-desc">Hold to ORBIT gravity wells. Release to SLINGSHOT forward. Avoid the red asteroids!</p>
+        <button class="btn" id="start-btn">START FLIGHT</button>
+    </div>
+
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const overlay = document.getElementById('overlay');
+    const startBtn = document.getElementById('start-btn');
+    const overlayTitle = document.getElementById('overlay-title');
+    const overlayDesc = document.getElementById('overlay-desc');
+
+    let width, height, scale;
+    let gameState = 'START';
+    let score = 0;
+    let cameraY = 0;
+
+    let player = {
+        x: 0, y: 0,
+        vx: 0, vy: -5,
+        radius: 8,
+        isOrbiting: false,
+        orbitTarget: null,
+        angle: 0,
+        orbitRadius: 0,
+        trail: []
+    };
+
+    let gravityWells = [];
+    let obstacles = [];
+    let particles = [];
+
+    function init() {
+        resize();
+        resetGame();
+        requestAnimationFrame(update);
+        
+        if ("serviceWorker" in navigator) {
+            navigator.serviceWorker.register("service-worker.js").catch(() => {
+                // Silent fail if file doesn't exist yet
+            });
+        }
+    }
+
+    function resize() {
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = width * window.devicePixelRatio;
+        canvas.height = height * window.devicePixelRatio;
+        canvas.style.width = width + 'px';
+        canvas.style.height = height + 'px';
+        ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
+    }
+
+    function resetGame() {
+        score = 0;
+        scoreEl.innerText = score;
+        cameraY = 0;
+        player.x = width / 2;
+        player.y = height * 0.7;
+        player.vx = 0;
+        player.vy = -height * 0.006;
+        player.isOrbiting = false;
+        player.trail = [];
+        gravityWells = [];
+        obstacles = [];
+        particles = [];
+        
+        for(let i = 0; i < 5; i++) {
+            spawnLayer(height * 0.4 - (i * 300));
+        }
+    }
+
+    function spawnLayer(y) {
+        gravityWells.push({
+            x: Math.random() * (width - 100) + 50,
+            y: y,
+            radius: 20 + Math.random() * 15,
+            pulse: 0
+        });
+
+        if (score > 1) {
+            for(let i = 0; i < 2; i++) {
+                obstacles.push({
+                    x: Math.random() * width,
+                    y: y + (Math.random() - 0.5) * 200,
+                    radius: 10 + Math.random() * 10
+                });
+            }
+        }
+    }
+
+    function createExplosion(x, y, color) {
+        for(let i = 0; i < 15; i++) {
+            particles.push({
+                x, y,
+                vx: (Math.random() - 0.5) * 10,
+                vy: (Math.random() - 0.5) * 10,
+                life: 1.0,
+                color
+            });
+        }
+    }
+
+    function handleActionStart() {
+        if (gameState !== 'PLAYING') return;
+        
+        let nearest = null;
+        let minDist = Infinity;
+        
+        gravityWells.forEach(well => {
+            const d = Math.hypot(player.x - well.x, player.y - well.y);
+            if (d < 220 && d < minDist) {
+                minDist = d;
+                nearest = well;
+            }
+        });
+
+        if (nearest) {
+            player.isOrbiting = true;
+            player.orbitTarget = nearest;
+            player.orbitRadius = minDist;
+            player.angle = Math.atan2(player.y - nearest.y, player.x - nearest.x);
+            const crossProduct = (player.x - nearest.x) * player.vy - (player.y - nearest.y) * player.vx;
+            player.orbitDir = crossProduct > 0 ? 1 : -1;
+        }
+    }
+
+    function handleActionEnd() {
+        if (player.isOrbiting) {
+            const speed = Math.max(Math.hypot(player.vx, player.vy), 7);
+            player.vx = -Math.sin(player.angle) * speed * player.orbitDir;
+            player.vy = Math.cos(player.angle) * speed * player.orbitDir;
+            player.isOrbiting = false;
+        }
+    }
+
+    function gameOver() {
+        if (gameState === 'GAMEOVER') return;
+        gameState = 'GAMEOVER';
+        overlayTitle.innerText = "CRASHED!";
+        overlayDesc.innerText = `You traveled ${score} units.`;
+        startBtn.innerText = "RETRY";
+        overlay.style.display = 'flex';
+        createExplosion(player.x, player.y, '#f43f5e');
+    }
+
+    function update() {
+        ctx.fillStyle = '#0a0a12';
+        ctx.fillRect(0, 0, width, height);
+
+        if (gameState === 'PLAYING') {
+            if (player.isOrbiting) {
+                const currentSpeed = Math.hypot(player.vx, player.vy);
+                const angularSpeed = currentSpeed / player.orbitRadius;
+                player.angle += angularSpeed * player.orbitDir;
+                player.x = player.orbitTarget.x + Math.cos(player.angle) * player.orbitRadius;
+                player.y = player.orbitTarget.y + Math.sin(player.angle) * player.orbitRadius;
+                
+                ctx.beginPath();
+                ctx.strokeStyle = 'rgba(79, 70, 229, 0.4)';
+                ctx.setLineDash([5, 5]);
+                ctx.arc(player.orbitTarget.x, player.orbitTarget.y - cameraY, player.orbitRadius, 0, Math.PI * 2);
+                ctx.stroke();
+                ctx.setLineDash([]);
+            } else {
+                player.x += player.vx;
+                player.y += player.vy;
+                player.vy += 0.03; 
+            }
+
+            player.trail.push({x: player.x, y: player.y});
+            if (player.trail.length > 15) player.trail.shift();
+
+            const targetCam = player.y - height * 0.6;
+            cameraY += (targetCam - cameraY) * 0.1;
+
+            obstacles.forEach(obs => {
+                if (Math.hypot(player.x - obs.x, player.y - obs.y) < player.radius + obs.radius) {
+                    gameOver();
+                }
+            });
+
+            if (gravityWells.length > 0 && player.y < gravityWells[gravityWells.length - 3].y) {
+                score++;
+                scoreEl.innerText = score;
+                spawnLayer(gravityWells[gravityWells.length - 1].y - 300);
+            }
+
+            if (player.x < -50 || player.x > width + 50 || player.y - cameraY > height + 200) {
+                gameOver();
+            }
+        }
+
+        // Starfield
+        ctx.fillStyle = 'white';
+        for(let i = 0; i < 40; i++) {
+            const sY = ((i * 137) % height + (-cameraY * 0.3)) % height;
+            ctx.globalAlpha = 0.15;
+            ctx.fillRect((i * 211) % width, sY, 2, 2);
+        }
+        ctx.globalAlpha = 1;
+
+        // Wells
+        gravityWells.forEach(well => {
+            well.pulse += 0.05;
+            const p = Math.sin(well.pulse) * 4;
+            const grad = ctx.createRadialGradient(well.x, well.y - cameraY, 0, well.x, well.y - cameraY, well.radius + p);
+            grad.addColorStop(0, '#4f46e5');
+            grad.addColorStop(1, 'transparent');
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(well.x, well.y - cameraY, well.radius + p, 0, Math.PI * 2);
+            ctx.fill();
+        });
+
+        // Obstacles
+        ctx.fillStyle = '#f43f5e';
+        obstacles.forEach(obs => {
+            ctx.beginPath();
+            ctx.arc(obs.x, obs.y - cameraY, obs.radius, 0, Math.PI * 2);
+            ctx.fill();
+        });
+
+        // Trail
+        if (player.trail.length > 1) {
+            ctx.beginPath();
+            ctx.strokeStyle = '#6366f1';
+            ctx.lineWidth = 2;
+            ctx.moveTo(player.trail[0].x, player.trail[0].y - cameraY);
+            for(let i = 1; i < player.trail.length; i++) {
+                ctx.lineTo(player.trail[i].x, player.trail[i].y - cameraY);
+            }
+            ctx.stroke();
+        }
+
+        // Ship
+        ctx.save();
+        ctx.translate(player.x, player.y - cameraY);
+        if (!player.isOrbiting) {
+            ctx.rotate(Math.atan2(player.vy, player.vx) + Math.PI/2);
+        } else {
+            ctx.rotate(player.angle + (player.orbitDir > 0 ? Math.PI : 0));
+        }
+        ctx.fillStyle = 'white';
+        ctx.beginPath();
+        ctx.moveTo(0, -10);
+        ctx.lineTo(6, 6);
+        ctx.lineTo(-6, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+
+        // Particles
+        particles.forEach((p, i) => {
+            p.x += p.vx;
+            p.y += p.vy;
+            p.life -= 0.02;
+            ctx.globalAlpha = p.life;
+            ctx.fillStyle = p.color;
+            ctx.fillRect(p.x, p.y - cameraY, 3, 3);
+            if(p.life <= 0) particles.splice(i, 1);
+        });
+        ctx.globalAlpha = 1;
+
+        requestAnimationFrame(update);
+    }
+
+    // Unified Pointer Events
+    window.addEventListener('pointerdown', (e) => {
+        if (e.target.tagName === 'BUTTON') return;
+        e.preventDefault();
+        handleActionStart();
+    });
+
+    window.addEventListener('pointerup', (e) => {
+        e.preventDefault();
+        handleActionEnd();
+    });
+
+    window.addEventListener('pointercancel', handleActionEnd);
+
+    startBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        resetGame();
+        gameState = 'PLAYING';
+        overlay.style.display = 'none';
+    });
+
+    window.addEventListener('resize', resize);
+    window.onload = init;
+</script>
+</body>
+</html>
